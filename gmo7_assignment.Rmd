@@ -1,0 +1,2052 @@
+---
+title: "GMO7 Assignment"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+date: "`r Sys.Date()`"
+author: "GM25601"
+---
+
+# GMO7 Assignment
+
+**AIM**: To determine if promoter variants upstream of *PCYT2* are associated with reduced *PCYT2* expression in children with epilepsy.
+
+Research questions:
+
+In section 2: Is variant frequency associated with epilepsy?
+
+In section 3: Is variant genotype associated with reduced PCYT2 expression?
+
+In section 4: An analysis of statistical power
+
+# 1. Set Up
+
+```{r echo = T, results = 'hide'}
+# Installing packages
+install.packages("tidyverse")
+install.packages("ggplot2")
+install.packages("coin")
+install.packages("genetics")
+install.packages("car")
+install.packages("ggpubr")
+install.packages("factoextra")
+install.packages("statmod")
+install.packages("pwr")
+install.packages("pROC")
+install.packages("knitr")
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      fig.path = "results/")
+```
+
+```{r echo = T, results = 'hide'}
+# Loading packages
+library(tidyverse)
+library(ggplot2)
+library(coin)
+library(genetics)
+library(car)
+library(ggpubr)
+library(factoextra)
+library(statmod)
+library(pwr)
+library(pROC)
+```
+
+```{r}
+# Setting a seed for reproducibility
+set.seed(33)
+```
+
+```{r}
+# Setting the ggplot theme
+theme_set(theme_minimal())
+```
+
+## 1.1 Data processing
+
+```{r, message=FALSE}
+# Reading in the relevant data as tibbles
+cohort_tb <- read_table('data/cohort.txt')
+variants_tb <- read_table('data/variants.vcf')
+gene_expression_tb <- read_csv('data/gene_expression.csv')
+```
+
+```{r, results='hide'}
+# Inspecting the data
+head(cohort_tb)
+head(variants_tb)
+head(gene_expression_tb)
+```
+
+### 1.1.1 Preparing the variants_tb to be merged with the other tibbles
+
+```{r}
+# Checking if patients have multiple variants
+
+n_patients_multiple_variants <- variants_tb |>
+  # Subset to rows with unique combinations of patient (SAMPLE) and variant (combinations of ID, REF and ALT)
+  distinct(SAMPLE, ID, REF, ALT) |>
+  # Count how many variants (ID, REF, ALT combinations) each patient (SAMPLE) has
+  count(SAMPLE) |>
+  # Keeps only patients (SAMPLE) with more than one variant
+  filter(n > 1) |>
+  # Counts how many patients remain
+  nrow()
+
+print(paste("There are", n_patients_multiple_variants, "patients with multiple variants."))
+```
+
+```{r}
+# Adding a column for how many variants a patient has
+
+variants_tb <- variants_tb |>
+  # Grouping by patient (SAMPLE)
+  group_by(SAMPLE) |>
+  # Add a column with the count of unique variants per sample
+  mutate(n_variants = n_distinct(across(c(ID, REF, ALT)))) |>
+  ungroup()
+```
+
+```{r}
+# Checking what variants there are
+variants_tb |>
+  distinct(ID, REF, ALT)
+```
+
+There are two variants with the same ID "." since they are novel. Need to create a variant_label column with new IDs to avoid confusion.
+
+```{r}
+variants_tb <- variants_tb |>
+  # Creates a new column called variant_label
+  # If ID is ".", a label is made from the CHROM, POS, REF and ALT columns
+  # Variant label is the same as ID if ID is not "."
+  mutate(variant_label = if_else(
+    ID == ".",
+    paste0(CHROM, ":", POS, ":", REF, ">", ALT),
+    ID
+  ))
+```
+
+```{r}
+# Checking if variants have been normalised - i.e., there is only one combination of REF and ALT per variant_label
+variants_tb |>
+  distinct(variant_label, REF, ALT)
+```
+
+```{r}
+# Checking if there are any variants that did not pass the quality filter
+n_samples_not_passed_fitler <- variants_tb |>
+  filter(FILTER != "PASS") |>
+  nrow()
+
+print(paste("There are", n_samples_not_passed_fitler, "variants that did not pass the quality filter."))
+```
+
+### 1.1.2 Preparing the gene_expression tibble to be merged with the other tibbles
+
+**Replicate aggregation:**
+
+Mean is used to calculate the replicate across the 3 technical replicates for each gene. Median is not used due to the small sample size - it would discard two-thirds of data points, reducing power.
+
+**Gene-length normalisation:**
+
+Assume this has already been applied.
+
+**Log2 transformation:**
+
+RNA-seq read counts are typically log-transformed due to the inherent skewness and heteroskedasticity of RNA-seq data. This is not applied due to uncertainty regarding how the reads have been processed previously.
+
+```{r, results='hide'}
+# Calculating the mean reads, the standard deviation of the reads and the coefficient of variation for each gene from its technical replicates
+
+gene_expression_tb <- gene_expression_tb |>
+  rowwise() |>
+  mutate(
+    mean_PCYT2 = mean(c_across(starts_with("PCYT2"))),
+    sd_PCYT2 = sd(c_across(starts_with("PCYT2"))),
+    cv_PCYT2 = (sd_PCYT2 / mean_PCYT2) * 100,
+    mean_SIRT7 = mean(c_across(starts_with("SIRT7"))),
+    sd_SIRT7 = sd(c_across(starts_with("SIRT7"))),
+    cv_SIRT7 = (sd_SIRT7 / mean_SIRT7) * 100,
+  ) |>
+  ungroup()
+head(gene_expression_tb)
+```
+
+Using coefficient of variance (CV) to see if measurements are reasonably consistent in technical variants.
+
+```{r}
+# Plot for technical variation of PCYT2
+ggplot(gene_expression_tb, aes(x = mean_PCYT2, y = cv_PCYT2)) +
+  geom_point(alpha = 0.5) +
+  labs(
+    title = "Technical Variation for PCYT2", 
+    x = "Mean Expression (counts)", 
+    y = "Coefficient of variation (%)"
+    )
+```
+
+```{r}
+ggplot(gene_expression_tb, aes(x = mean_SIRT7, y = cv_SIRT7)) +
+  geom_point(alpha = 0.5) +
+  labs(
+    title = "Technical Variation for SIRT7", 
+    x = "Mean Expression (counts)", 
+    y = "Coefficient of variation (%)"
+    )
+```
+
+The CV is the ratio of the standard deviation to the mean for each group of replicates.
+
+The CV for all observations is below 15%, which means that the standard deviation is within 15% of the mean for all observations. All except one point are below 10%. Not excluding the 'outlier' since the CV is still reasonably small (\< 15%) and it may represent biological signal.
+
+This means that the measurements are reasonably consistent across technical replicates and shows that using the mean to aggregate the expression values is reasonable.
+
+### 1.1.3 Combining the tibbles
+
+Creating a wider_variants_tb so that the data is tidy. Each row is 1 observation (patient_id)
+
+```{r}
+# Creating two new columns: 
+# variant_label : TRUE or FALSE if the patient does or does not have the variant
+# variant_level_genotype : shows the genotype for the variant if the patient has it
+
+wider_variants_tb <- variants_tb |>
+  mutate(has_variant = TRUE) |> # Setting TRUE as a default, change to false later if not
+  dplyr::select(SAMPLE, variant_label, GT, n_variants, has_variant, n_variants) |> 
+  pivot_wider(
+    names_from = variant_label, # new columns named after each variant
+    values_from = c(has_variant, GT), # Row values from whether a patient has a variant, or the genotype thereof
+    values_fill = list(has_variant = FALSE, GT = "0/0"), # Putting "FALSE" in the variant column if the patient does not have the variant, and putting "0/0" in the genotype column in the patient does not have the relevant variant
+    names_glue = "{variant_label}{ifelse(.value == 'has_variant', '', '_GT')}"
+  )
+```
+
+```{r}
+# Combining the cohort_tb with the gene_expression_tb
+combined_tb <- cohort_tb |>
+  full_join(gene_expression_tb, join_by(patient_id))
+head(combined_tb)
+```
+
+```{r}
+# Adding the wider_variants_tb to the combined_tb
+# Using patient_id and SAMPLE as the keys
+combined_tb <- combined_tb |>
+  full_join(wider_variants_tb, join_by(patient_id == SAMPLE)) 
+```
+
+```{r}
+# Replacing NA with 0 in n_variants for if a patient has no variants
+combined_tb <- combined_tb |>
+  mutate(
+  n_variants = replace_na(n_variants, 0)
+  )
+```
+
+```{r}
+# Getting a list of the variants I have used as columns
+variants_list <- unique(variants_tb$variant_label)
+```
+
+```{r}
+# Replacing any NA values in the variants columns with FALSE to indicate that the patient does not have that variant
+combined_tb <- combined_tb |>
+  mutate(across(all_of(variants_list), ~replace_na(.x, FALSE)))
+```
+
+```{r}
+# Similarly, replacing NA values with 0/0 in the equivalent GT columns to show the patient is wild-type
+combined_tb <- combined_tb |>
+  mutate(across(ends_with("_GT"), ~replace_na(.x, "0/0")))
+```
+
+```{r}
+# Creating a column for number of affected alleles
+# n_affected_alles = how many alleles a patient has that have a variant
+combined_tb <- combined_tb |>
+  mutate(
+    across(
+      ends_with("GT"), 
+      ~ ( .x == "0/1") * 1 + (.x == "1/1") * 2,
+      .names = "{.col}_count"
+    )
+  )
+head(combined_tb)
+```
+
+```{r}
+# Creating a column for total number of affected alleles
+combined_tb <- combined_tb |>
+  mutate(
+    n_affected_alleles = rowSums(pick(ends_with("GT_count")), na.rm = TRUE)
+  )
+```
+
+```{r}
+# Changing data types of columns to what is most appropriate
+combined_tb <- combined_tb |>
+  mutate(
+    n_variants = as.factor(n_variants, levels = c("0", "1", "2", "3")),
+    phenotype = as.factor(phenotype, levels = c("Epilepsy", "unaffected")),
+    across(ends_with("_GT_count"), as.numeric),
+    across(ends_with("_GT"), as.factor),
+    n_affected_alleles = as.factor(n_affected_alleles)
+    )
+```
+
+Calculating basic summary statistics
+
+```{r}
+combined_tb |> 
+  dplyr::select(mean_PCYT2, mean_SIRT7, phenotype, n_affected_alleles, n_variants) |> 
+  summary()
+```
+
+This gives the number of patients who have what kind of genotype for each variant.
+
+```{r}
+# Number of patients with each genotype for the known variants
+combined_tb |> 
+  dplyr::select("rs373468901_GT",
+                "rs377442650_GT") |> 
+  summary()
+
+# Number of patients with each genotype for the novel variants
+combined_tb |> 
+  dplyr::select("chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A_GT",
+                "chr17:81912397:G>A_GT") |> 
+  summary()
+```
+
+## 1.2 Hardy-Weinberg Equilibrium
+
+Testing if the variants are in Hardy-Weinberg Equilibrium (HWE).
+
+If a locus is in Hardy-Equilibrium, we assume:
+
+1\. Mate selection is independent of the allele at that locus (random mating - this assumption should be met because the patients are unrelated)
+
+2\. Genotype frequencies depend only on allele frequency (ignoring mutations and immigration)
+
+3\. There is no population admixture or stratification
+
+Assumption: frequency is \< 5 for at least one of the genotypes for at least one variant since we have small sample size
+
+Hence using hwe.exact() which uses a Fischer's Exact test instead of hwe.chisq()
+
+Fisher's Exact test better handles low cell counts than the Chi-Squared test, which relies on approximations
+
+### 1.2.1 HWE in the controls
+
+If the Hardy-Weinberg Equilibrium does not hold in the control population, it suggests:
+
+\- There is population admixture
+
+\- And/or there is population stratification
+
+\- And/or there are genotyping errors (hence the measured genotype is not the true genotype)
+
+\- And/or there is selection bias when creating the control cohort
+
+```{r}
+test_control_hwe <- function (variant_GT_column) { 
+  combined_tb |> 
+    filter(phenotype == "unaffected") |> 
+    pull({{ variant_GT_column }}) |> 
+    genotype() |> 
+    HWE.exact() |> 
+    print() 
+  }
+```
+
+```{r}
+test_control_hwe(rs373468901_GT)
+```
+
+```{r}
+test_control_hwe(rs377442650_GT)
+```
+
+```{r}
+test_control_hwe(`chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A_GT`)
+```
+
+```{r}
+test_control_hwe(`chr17:81912397:G>A_GT`)
+```
+
+For all four variants, the p-value is 1. With alpha = 0.05, this means that the null hypothesis that the variants are in Hardy-Weinberg Equilibrium is NOT rejected.
+
+Hence all four variants do not deviate from the Hardy-Weinberg Equilibrium. This suggests that there are not genotyping errors, and that we can proceed with our analysis.
+
+### 1.2.2 HWE in the affected patients
+
+If the Hardy-Weinberg Equilibrium does not hold in the affected population, it suggests:
+
+\- There is population admixture
+
+\- And/or there is population stratification
+
+\- And/or there is positive or negative selection for the variant because there is an association between the variant and disease state
+
+```{r}
+test_affected_hwe <- function (variant_GT_column) { 
+  combined_tb |> 
+    filter(phenotype == "Epilepsy") |> 
+    pull({{ variant_GT_column }}) |> 
+    genotype() |> 
+    HWE.exact() |> 
+    print() 
+  }
+```
+
+```{r}
+test_affected_hwe(rs373468901_GT)
+```
+
+```{r}
+test_affected_hwe(rs377442650_GT)
+```
+
+```{r}
+test_affected_hwe(`chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A_GT`)
+```
+
+```{r}
+test_affected_hwe(`chr17:81912397:G>A_GT`)
+```
+
+For all four variants, the p-value is greater than alpha = 0.05. This means that the null hypothesis that the variants are in Hardy-Weinberg Equilibrium is NOT rejected. This does not mean that the variants are not associated with epilepsy, but that the SNPs do not exert enough of a selective effect to skew frequencies away from what would be expected.
+
+Lack of deviation from HWE may also be due to the SNPs hav
+
+# 2. Is variant frequency associated with epilepsy?
+
+# 2.1 Test of association between variant frequencies and phenotype
+
+Variant frequency is a categorical variable, as is phenotype.
+
+Hence either a Chi-square test or a Fisher's Exact test should be used.
+
+## 2.1.1 Fisher's Exact Test
+
+Using the Fisher's Exact test because there a cell with a value of less than 5 due to the small sample sizes. E.g for rs377442650_GT we have already calculated that the 1/1 frequency is 3, without stratification by phenotype.
+
+Additionally, Fisher's Exact test is non-parametric. I assume the data is not normally distributed due to small sample sizes for some variants.
+
+### 2.1.1.1 Variant 1: chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG\>A
+
+```{r}
+contingency_table_var1 <- combined_tb |> 
+  dplyr::select(phenotype, `chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A_GT`) |> 
+  table() 
+# Changing the order of the columns from 0/0, 0/1 to 0/1, 0/0
+# so Fisher's Exact test will report the risk of the variant
+contingency_table_var1 <- contingency_table_var1[, c("0/1", "0/0")]
+print(contingency_table_var1)
+```
+
+```{r}
+var1_fisher_test_results <- fisher.test(contingency_table_var1) 
+print(var1_fisher_test_results)
+```
+
+P-value is greater than alpha (0.05) and the 95% confidence intervals for the odds ratio include 1. Wide confidence interval (uncertainty) due to rarity of variant.
+
+So the null hypothesis is NOT rejected.
+
+So there is not a statistically significant association between the variant and phenotype.
+
+But because we are working with rare variants the test may be under-powered so the failure to reject the null hypothesis may be incorrect (type II error, false negative). See section 4: Power calculations. This may apply to the other variants as well.
+
+### 2.1.1.2 Variant 2: chr17:81912397:G\>A
+
+```{r}
+contingency_table_var2 <- combined_tb |> 
+  dplyr::select(phenotype, `chr17:81912397:G>A_GT`) |> 
+  table() 
+contingency_table_var2 <- contingency_table_var2[, c("0/1", "0/0")]
+print(contingency_table_var2)
+```
+
+```{r}
+var2_fisher_test_results <- fisher.test(contingency_table_var2) 
+print(var2_fisher_test_results)
+```
+
+P-value is greater than alpha (0.05) and the 95% confidence intervals for the odds ratio include 1.
+
+So the null hypothesis is NOT rejected.
+
+So there is not a statistically significant association between the variant and phenotype.
+
+### 2.1.1.3 Variant 3: rs373468901
+
+```{r}
+contingency_table_var3 <- combined_tb |> 
+  dplyr::select(phenotype, rs373468901_GT) |> 
+  table() 
+print(contingency_table_var3)
+```
+
+Note that there is a cell with 0. The Fischer's Exact test can cope with this.
+
+It is a 2 x 3 contigency table, not a 2 x 2 contingency table. So `fisher.test()` will not give an odds ratio or confidence interval, only a p-value.
+
+```{r}
+var3_fisher_test_results <- fisher.test(contingency_table_var3) 
+print(var3_fisher_test_results)
+```
+
+There is a statistically significant association between phenotype and genotype for the rs373468901 variant, based on alpha = 0.05 since the p-value is less than alpha.
+
+This tells us that the variant genotypes are not distributed equally between the two phenotypes. At least one genotype is statistically significantly associated with genotype. We will need to do post-hoc tests to determine which one(s).
+
+#### 2.1.1.3.1 Variant 3 post-hoc tests
+
+##### 2.1.1.3.1.1 Fisher's Exact test for 0/1 vs 0/0
+
+```{r}
+wt_and_heterzygous_var3_contingency_table <- contingency_table_var3[, c("0/1", "0/0")] 
+wt_and_heterzygous_var3_fishers_results <- fisher.test(wt_and_heterzygous_var3_contingency_table) 
+wt_and_heterzygous_var3_fishers_results
+```
+
+The 0/1 vs 0/1 Fisher's Exact Test was statistically significant and the odds ratio did not include one. The odds of having epilepsy are 2.3 times higher if you are heterozygous for the variant relative to being homozygous.
+
+##### 2.1.1.3.1.2 Fisher's Exact test for 1/1 vs 0/0
+
+```{r}
+wt_and_homozygous_var3_contingency_table <- contingency_table_var3[, c("1/1", "0/0")] 
+wt_and_homozygous_var3_fishers_results <- fisher.test(
+                                          wt_and_homozygous_var3_contingency_table) 
+wt_and_homozygous_var3_fishers_results
+```
+
+The 0/0 vs 1/1 test was not statistically significant. However, this is likely because there were 5 homozygotes in the epilepsy group and none in the unaffected group, so the uncertainty is infinite. Cochran-Armitage Trend test can help determine if there is an additive effect.
+
+#### 2.1.1.3.2 Making a forest plot to visualise the odds ratios
+
+```{r}
+# Getting the sample sizes
+# Extract total n for 0/0
+n_wt <- sum(wt_and_heterzygous_var3_contingency_table[, 2])
+
+# Extract total n for 0/1
+n_het <- sum(wt_and_heterzygous_var3_contingency_table[, 1])
+
+# Extract total n for 1/1
+n_hom <- sum(wt_and_homozygous_var3_contingency_table[, 1])
+```
+
+```{r}
+# Making a tibble with the relevant information from the Fisher's Exact tests
+
+var3_forest_plot_tb <- tibble(
+  GT = ordered(factor(c("0/0", "0/1", "1/1"))),
+  n_size = c(n_wt, n_het, n_hom),
+  OR = c(1,
+         wt_and_heterzygous_var3_fishers_results$estimate,
+         wt_and_homozygous_var3_fishers_results$estimate),
+  lower_CI = c(NA,
+               wt_and_heterzygous_var3_fishers_results$conf.int[1],
+               wt_and_homozygous_var3_fishers_results$conf.int[1]),
+  upper_CI = c(NA,
+               wt_and_heterzygous_var3_fishers_results$conf.int[2],
+               wt_and_homozygous_var3_fishers_results$conf.int[2]),
+  p_value = c(NA,
+              wt_and_heterzygous_var3_fishers_results$p.value,
+              wt_and_homozygous_var3_fishers_results$p.value)
+) |>
+  mutate(y_label = paste0(GT, "\n(n = ", n_size, ")"))
+
+# Getting the sample sizes
+
+
+var3_forest_plot_tb |>
+  ggplot(aes(x = OR, y = reorder(y_label, as.numeric(GT)))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red") + # reference line
+  geom_errorbar(
+    aes(xmin = lower_CI, xmax = upper_CI), 
+    width = 0.1,
+    orientation = "y") +
+  geom_point(size = 5) +
+  geom_text(aes(label = ifelse(is.na(p_value), "", paste0("p = ", round(p_value, 4)))), 
+            vjust = -1.5, size = 3, hjust = 1) +
+  scale_x_log10() +
+  labs(
+    title = "Forest Plot of Epilepsy Risk by Genotype",
+    subtitle = "Variant rs373468901 (Reference: 0/0)",
+    x = "Odds Ratio",
+    y = "Genotype"
+  )
+```
+
+### 2.1.1.3.2 Variant 4: rs377442650
+
+```{r}
+contingency_table_var4 <- combined_tb |> 
+  dplyr::select(phenotype, rs377442650_GT) |> 
+  table()
+print(contingency_table_var4)
+```
+
+```{r}
+var4_fisher_test_results <- fisher.test(contingency_table_var4) 
+print(var4_fisher_test_results)
+```
+
+There is a statistically significant association between phenotype and genotype for the rs377442650 variant, based on alpha = 0.05 since the p-value is less than alpha.
+
+This tells us that the variant genotypes are not distributed equally between the two phenotypes. At least one genotype is statistically significantly associated with genotype. We will need to do post-hoc tests to determine which one(s).
+
+#### 2.1.1.3.2.1 Variant 4 post-hoc tests
+
+Performing the fisher's exact tests for 0/1 vs 0/0 and for 1/1 vs 0/0
+
+##### 2.1.1.3.2.1.1 Fisher's Exact test for 0/1 vs 0/0
+
+```{r}
+wt_and_heterzygous_var4_contingency_table <- contingency_table_var4[, c("0/1", "0/0")] 
+wt_and_heterzygous_var4_fishers_results <- fisher.test(wt_and_heterzygous_var4_contingency_table) 
+wt_and_heterzygous_var4_fishers_results
+```
+
+The 0/1 vs 0/0 test was statistically significant (p \< 0.05). Being heterozygous increases odds of being in the epilepsy group by 3.56 x relative to being wildtype.
+
+##### 2.1.1.3.2.1.2 Fisher's Exact test for 1/1 vs 0/0
+
+```{r}
+wt_and_homozygous_var4_contingency_table <- contingency_table_var4[, c("1/1", "0/0")] 
+wt_and_homozygous_var4_fishers_results <- fisher.test(wt_and_homozygous_var4_contingency_table)
+wt_and_homozygous_var4_fishers_results
+```
+
+The 0/1 vs 0/0 Fisher's Exact Test was statistically significant, whereas the 0/0 vs 1/1 test was not. However, this may be because there are 3 homozygotes in the epilepsy group and none in the unaffected group, so the error is larger (infinite uncertainty). Cochran-Armitage Trend test can help determine if there is an additive effect.
+
+#### 2.1.1.3.2.2 Making a forest plot to visualise the odds ratios
+
+```{r}
+# Getting the sample sizes
+# Extract total n for 0/0
+n_wt <- sum(wt_and_heterzygous_var4_contingency_table[, 2])
+
+# Extract total n for 0/1
+n_het <- sum(wt_and_heterzygous_var4_contingency_table[, 1])
+
+# Extract total n for 1/1
+n_hom <- sum(wt_and_homozygous_var4_contingency_table[, 1])
+```
+
+```{r}
+# Making a tibble with the relevant information from the Fisher's Exact tests
+
+var3_forest_plot_tb <- tibble(
+  GT = ordered(factor(c("0/0", "0/1", "1/1"))),
+  n_size = c(n_wt, n_het, n_hom),
+  OR = c(1,
+         wt_and_heterzygous_var4_fishers_results$estimate,
+         wt_and_homozygous_var4_fishers_results$estimate),
+  lower_CI = c(NA,
+               wt_and_heterzygous_var4_fishers_results$conf.int[1],
+               wt_and_homozygous_var4_fishers_results$conf.int[1]),
+  upper_CI = c(NA,
+               wt_and_heterzygous_var4_fishers_results$conf.int[2],
+               wt_and_homozygous_var4_fishers_results$conf.int[2]),
+  p_value = c(NA,
+              wt_and_heterzygous_var4_fishers_results$p.value,
+              wt_and_homozygous_var4_fishers_results$p.value)
+) |>
+  mutate(y_label = paste0(GT, "\n(n = ", n_size, ")"))
+
+# Getting the sample sizes
+
+
+var3_forest_plot_tb |>
+  ggplot(aes(x = OR, y = reorder(y_label, as.numeric(GT)))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red") + # reference line
+  geom_errorbar(
+    aes(xmin = lower_CI, xmax = upper_CI), 
+    width = 0.1,
+    orientation = "y") +
+  geom_point(size = 5) +
+  geom_text(aes(label = ifelse(is.na(p_value), "", paste0("p = ", round(p_value, 4)))), 
+            vjust = -1.5, size = 3, hjust = 1) +
+  scale_x_log10() +
+  labs(
+    title = "Forest Plot of Epilepsy Risk by Genotype",
+    subtitle = "Variant rs377442650 (Reference: 0/0)",
+    x = "Odds Ratio",
+    y = "Genotype"
+  )
+```
+
+### 2.1.1.4 Combined forest plot for the significant variants
+
+```{r}
+# Helper function to extract data from Fisher results
+extract_variant_data <- function(variant_name, wt_het_tab, wt_het_res, wt_hom_tab, wt_hom_res) {
+  tibble(
+    Variant = variant_name,
+    GT = ordered(factor(c("0/0", "0/1", "1/1"), levels = c("0/0", "0/1", "1/1"))),
+    n_size = c(sum(wt_het_tab[, 2]), sum(wt_het_tab[, 1]), sum(wt_hom_tab[, 1])),
+    OR = c(1, wt_het_res$estimate, wt_hom_res$estimate),
+    lower_CI = c(NA, wt_het_res$conf.int[1], wt_hom_res$conf.int[1]),
+    upper_CI = c(NA, wt_het_res$conf.int[2], wt_hom_res$conf.int[2]),
+    p_value = c(NA, wt_het_res$p.value, wt_hom_res$p.value)
+  )
+}
+
+# Combine the datasets
+forest_combined_tb <- bind_rows(
+  extract_variant_data("rs373468901", 
+                       wt_and_heterzygous_var3_contingency_table, wt_and_heterzygous_var3_fishers_results,
+                       wt_and_homozygous_var3_contingency_table, wt_and_homozygous_var3_fishers_results),
+  extract_variant_data("rs377442650", 
+                       wt_and_heterzygous_var4_contingency_table, wt_and_heterzygous_var4_fishers_results,
+                       wt_and_homozygous_var4_contingency_table, wt_and_homozygous_var4_fishers_results)
+) |>
+  mutate(y_label = paste0(GT, "\n(n=", n_size, ")"))
+```
+
+```{r figOneCombinedForestPlot}
+# This looks ugly in RMarkdown but when exported looks better on the poster
+plt <- ggplot(forest_combined_tb, aes(x = OR, y = GT, color = Variant)) +
+      geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+      geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), 
+                     height = 0.3, 
+                     position = position_dodge(width = 0.8),
+                     linewidth = 1.2) +
+      geom_point(size = 6, position = position_dodge(width = 0.8)) +
+      geom_text(aes(label = ifelse(is.na(p_value), 
+                                   paste0("n = ", n_size), 
+                                   paste0("p = ", round(p_value, 4), ", n = ", n_size))), 
+                position = position_dodge(width = 0.8),
+                hjust = 1,
+                vjust = 1.75,
+                size = 4, 
+                lineheight = 0.9, 
+                show.legend = FALSE) +
+      scale_x_log10() +
+      # Expand the y-axis slightly so labels don't hit the top/bottom edges
+      scale_y_discrete(expand = expansion(mult = c(0.2, 0.2))) +
+      scale_color_brewer(palette = "Set1") + 
+      theme(
+        legend.position = "bottom",
+        #panel.grid.minor = element_blank(),
+        axis.title = element_text(size = 22),   
+        axis.text = element_text(size = 22),                  
+        legend.title = element_text(size = 18),
+        legend.text = element_text(size = 16),
+        # Adding a bit of extra margin to the right for the text labels
+        plot.margin = margin(t = 10, r = 40, b = 10, l = 10)
+      ) +
+      labs(
+        x = "Odds Ratio (Log Scale)",
+        y = "Genotype",
+        color = "Variant"
+      )
+plt
+ggsave(plot = plt, filename = "results/fig1.png")
+```
+
+***NOTE:***
+
+*The two variants which were statistically significantly associated with phenotype according to the Fisher's Exact tests will continue to be tested in this analysis.*
+
+Making the assumption that the other variants are truly not associated with phenotype, though the tests may be under-powered.
+
+## 2.2.1 Cochran-Armitage Trend Test
+
+Determining the genetic model for the two variants that are associated with phenotype according to the Fisher's Exact tests.
+
+The Cochran-Armitage Trend test takes proportions and sees if there is a linear trend over ordered levels e.g. genotypes.
+
+It is a test of association between an ordinal variable (genotypes) and categorical variable (phenotype).
+
+### 2.2.1.1 Variant 3: rs373468901
+
+#### 2.2.1.1.1 Cochran-Armitage Trend Test
+
+Weighting for each genotype is equal (additive model).
+
+```{r}
+# Testing for a linear trend between phenotype and variant genotype
+
+var3_trend_test_tb <- combined_tb |> 
+  dplyr::select(phenotype, rs373468901_GT)
+
+var3_trend_test_tb$rs373468901_GT <- ordered(var3_trend_test_tb$rs373468901_GT)
+
+independence_test(phenotype ~ rs373468901_GT, data = var3_trend_test_tb, teststat = "quad", scores = list(rs373468901_GT = c(0, 1, 2)))
+```
+
+```{r}
+contingency_table_var3
+```
+
+There is a statistically significant association between the rs373468901 variant and phenotype, suggesting that as the number of risk alleles increases, so too does the likelihood of epilepsy (direction of affect assumed from the contigency table - no homozygotes in the control population). This is consistent with a gene dosage/additive effect.
+
+### 2.2.1.2 Variant 4: rs377442650
+
+#### 2.2.1.2.1 Cochran-Armitage Trend Test
+
+Weighting for each genotype is equal (additive model).
+
+```{r}
+var4_trend_test_tb <- combined_tb |>
+  dplyr::select(phenotype, rs377442650_GT)
+
+var4_trend_test_tb$rs377442650_GT <- ordered(var4_trend_test_tb$rs377442650_GT)
+
+independence_test(phenotype ~ rs377442650_GT,
+                  data = var4_trend_test_tb,
+                  teststat = "quad",
+                  scores = list(rs377442650_GT = c(0, 1, 2)))
+```
+
+```{r}
+contingency_table_var4
+```
+
+Significant p-value for CA Trend test.
+
+# 2.3.1 Linkage disequilibrium
+
+Need to calculate linkage equilibrium, because it may seem that a variant is causal for a phenotype, where in reality it is in linkage disequilibrium with another variant that is the causal variant.
+
+```{r}
+indel <- genotype(combined_tb$`chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A_GT`, sep = "/") # POS 81911677
+substitution <- genotype(combined_tb$`chr17:81912397:G>A_GT`, sep = "/")
+rs373468901 <- genotype(combined_tb$rs373468901_GT, sep = "/") 
+rs377442650 <- genotype(combined_tb$rs377442650_GT, sep = "/") 
+
+# Ordered based on POS in VCF file
+all_genotypes <- makeGenotypes(data.frame(indel, # POS 81911677
+                                          rs373468901, # POS 81911685
+                                          rs377442650, # POS 81911686
+                                          substitution)) # POS 81912397
+```
+
+```{r}
+LDMat <- LD(all_genotypes)$"D'"
+avg_LD <- round(mean(LDMat, na.rm = T), 4)
+print(paste("The average LD across the 4 variants is:", avg_LD))
+```
+
+```{r}
+LD(all_genotypes)
+```
+
+```{r}
+# Selecting the D' value (normalised LD coefficient)
+# D' ranges from 0 to 1 where 1 is no historical recombination and 0 is free recombination
+# So the closer D' is to 1, the more linked the variants
+LDMat <- LD(all_genotypes)$"D'"
+LDMat_pval <- LD(all_genotypes)$"P-value"
+```
+
+```{r}
+# All LD values are statistically significant
+print(LDMat_pval)
+```
+
+```{r}
+# Very high LD between rs377442650 and rs373468901
+# Makes sense since they are 1 bp apart
+# High between rs373468901 and indel but they are also close together
+print(LDMat)
+```
+
+The rs377442650 and rs373468901 variants are co-inherited based on LD analysis.
+
+# 3. Is variant genotype associated with reduced *PCYT2* expression?
+
+Answering this question involves a test of difference between a dependent scale variable (mean gene expression) and variant genotype (categorical).
+
+## 3.1 Testing difference in mean gene expression between genotypes
+
+To test the difference in mean gene expression between genotypes, the simplest method would be to do an ANOVA test.
+
+The ANOVA test relies on the following assumptions which need to be tested before we can perform it:
+
+1\. The data is (approximately) normally distributed
+
+2\. There is homogeneity of variance
+
+3\. The observations are independent (we can assume this is met since the patients are unrelated)
+
+## 3.1.1 Testing assumption of normality
+
+### 3.1.1.1 PCYT2
+
+```{r}
+# Testing if we can assume normality for mean PCYT2 counts
+qqnorm(combined_tb$mean_PCYT2)
+qqline(combined_tb$mean_PCYT2, col = "red")
+```
+
+```{r}
+# Shapiro test: Null hypothesis is that the data is normally distributed
+shapiro.test(combined_tb$mean_PCYT2)
+```
+
+The mean PCYT2 gene expression data does not appear to be normally distributed. The qqplot does not show a straight line, and the Shapiro-Wilk normality test has a p value less than 0.05 so the null hypothesis that the data is normally distributed is rejected. A parametric test like an ANOVA test would not be appropriate for this data.
+
+However, if we stratify by number of variant alleles we can see that may explain the different lines within the qq plot above.
+
+```{r}
+# Histogram of PCYT2 gene expression
+
+combined_tb |> 
+  ggplot(aes(x = mean_PCYT2, fill = phenotype)) + 
+  #geom_density(alpha = 0.5) +
+  geom_histogram(binwidth = 5) + 
+  labs( 
+    title = "PCYT2 Expression Histogram by Phenotype", 
+    x = "Mean PCYT2 Expression", 
+    y = "Counts" 
+    )
+```
+
+From the histogram we can see some subpopulations, perhaps if controlled for genotype/variant then it would be normally distributed. Lower expressors seem to have a variant
+
+```{r}
+# Histogram of PCYT2 gene expression
+
+combined_tb |> 
+  ggplot(aes(x = mean_PCYT2, fill = phenotype)) + 
+  #geom_density(alpha = 0.5) +
+  geom_histogram(binwidth = 5) + 
+  labs( 
+    title = "PCYT2 Expression Histogram by Phenotype", 
+    x = "Mean PCYT2 Expression", 
+    y = "Counts" 
+    ) +
+  theme(legend.position = "bottom")
+
+# Visualization to see if genotypes explain the 'modes'
+ggplot(combined_tb, aes(x = mean_PCYT2, fill = rs373468901_GT)) +
+  geom_histogram(binwidth = 5) +
+  facet_wrap(~phenotype) +
+  labs(title = "PCYT2 Expression Distribution by Genotype and Phenotype") +
+  theme(legend.position = "bottom")
+
+ggplot(combined_tb, aes(x = mean_PCYT2, fill = rs377442650_GT)) +
+  geom_histogram(binwidth = 5) +
+  facet_wrap(~phenotype) +
+  labs(title = "PCYT2 Expression Distribution by Genotype and Phenotype") +
+  theme(legend.position = "bottom")
+
+ggplot(combined_tb, aes(x = mean_PCYT2, fill = `chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A_GT`)) +
+  geom_histogram(binwidth = 5) +
+  facet_wrap(~phenotype) +
+  labs(title = "PCYT2 Expression Distribution by Genotype and Phenotype") +
+  theme(legend.position = "bottom")
+
+ggplot(combined_tb, aes(x = mean_PCYT2, fill = `chr17:81912397:G>A_GT`)) +
+  geom_histogram(binwidth = 5) +
+  facet_wrap(~phenotype) +
+  labs(title = "PCYT2 Expression Distribution by Genotype and Phenotype") +
+  theme(legend.position = "bottom")
+```
+
+```{r nVariantsHist}
+
+pheno_names <- c("Epilepsy" = "Epilepsy", "unaffected" = "Unaffected")
+
+plt <- ggplot(combined_tb, aes(x = mean_PCYT2, fill = factor(n_variants))) +
+  geom_histogram(binwidth = 5) +
+  labs(x = "Mean PCYT2 expression",
+       y = "Count",
+       fill = "Number of variants") +
+  theme(
+          legend.position = "bottom",
+          axis.title = element_text(size = 22),   
+          axis.text = element_text(size = 22),                  
+          legend.title = element_text(size = 18),
+          legend.text = element_text(size = 16)
+        ) +
+  facet_wrap(~phenotype,
+             labeller = as_labeller(pheno_names))
+
+show(plt)
+
+ggsave(plot = plt, "results/nVarsHist.png")
+```
+
+```{r}
+ggplot(combined_tb, aes(sample = mean_PCYT2)) +
+  stat_qq() +
+  stat_qq_line(color = "red") +
+  facet_wrap(~ n_affected_alleles) +
+  labs(
+    title = "QQ plots of mean PCYT2 expression",
+    x = "Theoretical quantiles",
+    y = "Sample quantiles"
+  )
+```
+
+Looks like for 0, 1 and 2 it is normally distributed. Testing with Shapiro-Wilk.
+
+```{r}
+# Testing if mean PCYT2 is normally distributed within 0, 1 and 2 variant allele groups
+
+shapiro_results <- combined_tb |>
+  filter(n_affected_alleles %in% c(0, 1, 2)) |>
+  group_by(n_affected_alleles) |>
+  summarize(
+    W_statistic = shapiro.test(mean_PCYT2)$statistic,
+    p_value = shapiro.test(mean_PCYT2)$p.value
+  )
+
+print(shapiro_results)
+```
+
+```{r figFiveQQPlot}
+# Making a QQ plot for just the 0, 1, 2 n_affected alleles group
+
+# creating a list of new names for the facets
+facet_names <- c("0" = "No variant alleles",
+                 "1" = "1 variant alleles",
+                 "2" = "2 variant alleles")
+
+# Creating labels based off the shapiro wilk test
+shapiro_labels <- shapiro_results |>
+  mutate(
+    # Create the text string (using scientific notation for very small p-values)
+    label_text = paste0("p = ", formatC(p_value, format = "e", digits = 2)),
+    # Set coordinates (adjust based on your plot's axes)
+    x_coord = -1.5, 
+    y_coord = max(combined_tb$mean_PCYT2, na.rm = TRUE) * 1.05
+  )
+
+qqplt <- combined_tb |>
+  filter(n_affected_alleles %in% c(0, 1, 2)) |>
+  ggplot(aes(sample = mean_PCYT2)) +
+  stat_qq() +
+  stat_qq_line(color = "red") +
+  
+  # Add the labels from the shapiro-wilk test
+  geom_text(data = shapiro_labels, 
+            aes(x = x_coord, y = y_coord, label = label_text),
+            inherit.aes = FALSE, 
+            size = 5, 
+            hjust = 0.5) + 
+  
+  facet_wrap(~ n_affected_alleles,
+             labeller = as_labeller(facet_names)) +
+  labs(
+    x = "Theoretical quantiles",
+    y = "Sample quantiles"
+  ) +
+  theme(
+    axis.title = element_text(size = 22),   
+    axis.text = element_text(size = 22),                  
+    strip.text = element_text(size = 18)
+  )
+show(qqplt)
+
+ggsave(plot = qqplt, "results/figFiveQQPlot.png")
+```
+
+p-val \> 0.05 for the groups above - they are normally distributed.
+
+This fits with the additive gene dosage model implied by the Cochran-Armitage test.
+
+### 3.1.1.2 SIRT7
+
+```{r}
+# Testing if we can assume normality for mean PCYT2 counts
+qqnorm(combined_tb$mean_SIRT7)
+qqline(combined_tb$mean_SIRT7, col = "red")
+```
+
+```{r}
+# Shapiro test: Null hypothesis is that the data is normally distributed
+shapiro.test(combined_tb$mean_SIRT7)
+```
+
+The mean SIRT7 gene expression data does not appear to be normally distributed. The qqplot does not show a straight line, and the Shapiro-Wilk normality test has a p valye less than 0.05 so the null hypothesis that the data is normally distributed is rejected. A parametric test like an ANOVA test would not be appropriate for this data. Looking at the histogram there seem to be a small set of outliers who are causing this, perhaps if they are excluded the data would be normal.
+
+```{r}
+# Histogram of SIRT7 gene expression
+
+combined_tb |> 
+  ggplot(aes(x = mean_SIRT7, fill = phenotype)) + 
+  geom_histogram(binwidth = 5) + 
+  labs( 
+    title = "SIRT7 Expression Histogram by Phenotype", 
+    x = "Mean SIRT7 Expression", 
+    y = "Counts" 
+    )
+```
+
+```{r}
+ggplot(combined_tb, aes(sample = mean_SIRT7)) +
+  stat_qq() +
+  stat_qq_line(color = "red") +
+  facet_wrap(~ n_affected_alleles) +
+  labs(
+    title = "QQ plots of mean SIRT7 expression",
+    x = "Theoretical quantiles",
+    y = "Sample quantiles"
+  )
+```
+
+## 3.1.2 Testing assumption of homogeneity of variance
+
+#### 3.1.2.1 PCYT2
+
+```{r}
+# Testing homogeneity of variance across variant genotypes
+
+# rs373468901
+print("=== Levene Test rs373468901 ===")
+leveneTest(mean_PCYT2 ~ rs373468901_GT, combined_tb)
+
+# rs377442650
+print("=== Levene Test rs377442650 ===")
+leveneTest(mean_PCYT2 ~ rs377442650_GT, combined_tb)
+```
+
+Levene Test is significant (p-value \< 0.05) for all variant genotypes, so the null hypothesis (homoscedacicity) is rejected. So data is heteroscedastic.
+
+The p-value is less than 0.05, so the null hypothesis is rejected. The null hypothesis is that the groups have equal variances. Thus, this result indicates that there is NOT homogeneity of variance. Visually we can see this on the box plots. There seem to be some subpopulations which may be the cause of this.
+
+```{r}
+# Boxplots of mean PCYT2 by genotype
+
+# rs373468901
+combined_tb |> 
+  ggplot(aes(x = rs373468901_GT, y = mean_PCYT2, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "PCYT2 Expression by rs373468901 Genotype" 
+    )
+
+# rs377442650
+combined_tb |> 
+  ggplot(aes(x = rs377442650_GT, y = mean_PCYT2, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "PCYT2 Expression by rs377442650 Genotype" 
+    )
+
+# PCYT2 expression by number of affected alleles
+combined_tb |> 
+  ggplot(aes(x = n_affected_alleles, y = mean_PCYT2, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "PCYT2 Expression by number of affected alleles" 
+    )
+
+# PCYT2 expression by number of variants
+combined_tb |> 
+  ggplot(aes(x = n_variants, y = mean_PCYT2, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "PCYT2 Expression by number of variants" 
+    )
+```
+
+#### 3.1.2.2 SIRT7
+
+```{r}
+# Testing homogeneity of variance across variant genotypes
+
+# rs373468901
+print("=== Levene Test rs373468901 ===")
+leveneTest(mean_SIRT7 ~ rs373468901_GT, combined_tb)
+
+# rs377442650
+print("=== Levene Test rs377442650 ===")
+leveneTest(mean_SIRT7 ~ rs377442650_GT, combined_tb)
+```
+
+Levene test NOT significant- data is homoscedastic.
+
+```{r}
+# Boxplots of mean SIRT7 by genotype
+
+# rs373468901
+combined_tb |> 
+  ggplot(aes(x = rs373468901_GT, y = mean_SIRT7, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "SIRT7 Expression by rs373468901 Genotype" 
+    )
+
+# rs377442650
+combined_tb |> 
+  ggplot(aes(x = rs377442650_GT, y = mean_SIRT7, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "SIRT7 Expression by rs377442650 Genotype" 
+    )
+
+# PCYT2 expression by number of affected alleles
+combined_tb |> 
+  ggplot(aes(x = n_affected_alleles, y = mean_SIRT7, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "SIRT7 Expression by number of affected alleles" 
+    )
+
+# PCYT2 expression by number of variants
+combined_tb |> 
+  ggplot(aes(x = n_variants, y = mean_SIRT7, fill = phenotype)) + 
+  geom_boxplot() + 
+  labs( 
+    title = "SIRT7 Expression by number of variants" 
+    )
+```
+
+## 3.2 Non-parametric tests for differences in gene expression between genotype
+
+Given that we cannot make the assumption that the data follows a normal distribution, a non-parametric test is necessary.
+
+### 3.2.1 PCYT2 mean expression
+
+#### 3.2.1.1 rs373468901
+
+Using a Kruskal-Wallis test for difference in means.
+
+Non-parametric test: does not matter that the data is non-normal, heteroscedastic
+
+There is still an assumption of independence
+
+```{r}
+# Kruskal-Wallis Test for difference in means
+kruskal_result <- kruskal.test(mean_PCYT2 ~ rs373468901_GT, data = combined_tb)
+kruskal_result
+
+```
+
+Big chi-squared & significant (p-value \<\<\< 0.05), so genotype affects PCYT2 expression.
+
+```{r}
+# Wilcox-Rank Sum test: also non-parametric
+# Post-hoc pairwise comparison
+pairwise.wilcox.test(combined_tb$mean_PCYT2, 
+                     combined_tb$rs373468901_GT)
+```
+
+All pairwise p-values are significant; further evidence for additive gene dosage model from Cochran-Armitage Trend test.
+
+```{r kwBoxplotPCYT2var1}
+# Boxplot comparing genotype and mean PCYT2 expression
+# This looks ugly in RMarkdown but when exported looks better on the poster
+plt <- ggplot(combined_tb, aes(x = rs373468901_GT, y = mean_PCYT2, fill = rs373468901_GT)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    geom_jitter(width = 0.2, alpha = 0.3) + 
+    labs(x = "rs373468901 genotype",
+         y = "Mean PCYT2 expression") +
+    stat_compare_means(method = "kruskal.test", label.y = max(combined_tb$mean_PCYT2) * 1.1) + 
+    stat_compare_means(comparisons = list(c("0/0", "0/1"), c("0/1", "1/1"), c("0/0", "1/1")),
+                       method = "wilcox.test", 
+                       label = "p.signif") +
+    theme(
+          legend.position = "bottom",
+          axis.title = element_text(size = 22),   
+          axis.text = element_text(size = 22),                  
+          legend.title = element_text(size = 18),
+          legend.text = element_text(size = 16)
+        ) +
+    labs(
+      fill = "rs373468901 genotype"
+    )
+
+ggsave("results/kwBoxplotPCYT2var1.png", plot = plt)
+
+show(plt)
+```
+
+Based on boxplot mean PCYT2 gene expression decreases as no. of alleles with the variant increases.
+
+#### 3.2.1.2 rs377442650
+
+```{r}
+# Kruskal-Wallis Test for difference in means 
+# Non-parametric test: does not matter that the data is non-normal, heteroscedastic 
+kruskal_result <- kruskal.test(mean_PCYT2 ~ rs377442650_GT, data = combined_tb) 
+kruskal_result
+```
+
+Large chi-squared, significant p-value. Genotype affects mean PCYT2 expression.
+
+```{r}
+# Wilcox-Rank Sum test: also non-parametric
+# Post-hoc pairwise comparison
+pairwise.wilcox.test(combined_tb$mean_PCYT2, 
+                     combined_tb$rs377442650_GT)
+```
+
+All pairwise p-values are significant; further evidence for additive gene dosage model from Cochran-Armitage Trend test.
+
+```{r kwBoxplotPCYT2var2}
+# Boxplot comparing genotype and mean PCYT2 expression
+# This looks ugly in RMarkdown but when exported looks better on the poster
+plt <- ggplot(combined_tb, aes(x = rs377442650_GT, y = mean_PCYT2, fill = rs377442650_GT)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    geom_jitter(width = 0.2, alpha = 0.3) + 
+    labs(x = "rs377442650 genotype",
+         y = "Mean PCYT2 expression") +
+    stat_compare_means(method = "kruskal.test", label.y = max(combined_tb$mean_PCYT2) * 1.1) + 
+    stat_compare_means(comparisons = list(c("0/0", "0/1"), c("0/1", "1/1"), c("0/0", "1/1")),
+                       method = "wilcox.test", 
+                       label = "p.signif") +
+    theme(
+          legend.position = "bottom",
+          axis.title = element_text(size = 22),   
+          axis.text = element_text(size = 22),                  
+          legend.title = element_text(size = 18),
+          legend.text = element_text(size = 16)
+        ) +
+    labs(
+      fill = "rs377442650 genotype"
+    )
+
+ggsave("results/kwBoxplotPCYT2var2.png", plot = plt)
+
+show(plt)
+```
+
+Based on boxplot mean PCYT2 gene expression decreases as no. of alleles with the variant increases.
+
+### 3.2.2 SIRT7 mean expression
+
+#### 3.2.2.1 rs373468901
+
+```{r}
+# Kruskal-Wallis Test for difference in means
+# Non-parametric test: does not matter that the data is non-normal, heteroscedastic
+kruskal_result <- kruskal.test(mean_SIRT7 ~ rs373468901_GT, data = combined_tb)
+kruskal_result
+
+```
+
+Small chi-squared & non-significant (p-value \> 0.05), so genotype does not affect *SIRT7* expression.
+
+#### 3.2.2.2 rs377442650
+
+```{r}
+# Kruskal-Wallis Test for difference in means 
+# Non-parametric test: does not matter that the data is non-normal, heteroscedastic 
+kruskal_result <- kruskal.test(mean_SIRT7 ~ rs377442650_GT, data = combined_tb) 
+kruskal_result
+```
+
+Small chi-squared, non-significant p-value. Genotype does not affect mean SIRT7 expression.
+
+### 3.2.3 Corresponding non-parametric permutation test
+
+#### 3.2.3.1 Mean PCYT2 expression vs genotype
+
+Advantages of a permutation test over the Kruskal-Wallis test:
+
+Kruskal-Wallis uses ranks, whereas the permutation test uses resampling of the raw data.
+
+Kruskal-Wallis relies on a chi-square approximation, which can be inaccurate with small sample sizes which we have here because the variants are rare.
+
+This means that the permutation test has superior statistical power.
+
+```{r}
+# Permutation test to see if rs373468901 genotype affects mean PCYT2 expression
+rs373468901_permuation_test <- independence_test(mean_PCYT2 ~ rs373468901_GT, 
+                                 data = combined_tb, 
+                                 distribution = approximate(nresample = 10000))
+rs373468901_permuation_test
+```
+
+Significant - p-value \< 0.05. rs373468901 affects genotype.
+
+```{r}
+# 1. Extract the null distribution and the observed statistic
+# support() gets the test statistics from the 10,000 resamples
+null_values <- support(rs373468901_permuation_test)
+obs_stat <- statistic(rs373468901_permuation_test)
+p_val <- pvalue(rs373468901_permuation_test)
+
+# 2. Create the plot
+ggplot(data.frame(maxT = null_values), aes(x = maxT)) +
+  # The histogram of the 10,000 permutations (the Null Hypothesis)
+  geom_histogram(bins = 40, fill = "gray70", color = "white") +
+  
+  # A vertical line for your actual observed data
+  geom_vline(xintercept = obs_stat, color = "firebrick", size = 1, linetype = "dashed") +
+  
+  # Labels and P-value
+  labs(
+    title = "Permutation Distribution for rs373468901",
+    subtitle = paste("Based on 10,000 resamples | p-value =", format.pval(p_val)),
+    x = "Test Statistic (maxT)",
+    y = "Frequency (Permutations)"
+  ) +
+  # Annotation for the observed value
+  annotate("text", x = obs_stat, y = 500, label = paste("Observed T =", round(obs_stat, 2)), 
+           color = "firebrick", angle = 90, vjust = -0.5, fontface = "bold")
+```
+
+The observed test statistic is not part of the null distribution, which indicates that it is statistically significant.
+
+```{r}
+# Post-hoc permutation tests for rs373468901
+# One-way tests for comparisons between two groups of genotypes to see if both 0/1 and 1/1 genotypes make a difference against wildtype or if it is just 0/1 or 1/1
+
+# 0/0 vs 0/1
+test_00_vs_01 <- oneway_test(mean_PCYT2 ~ rs373468901_GT, 
+                             data = subset(combined_tb, rs373468901_GT %in% c("0/0", "0/1")),
+                             distribution = approximate(nresample = 10000))
+test_00_vs_01
+```
+
+```{r}
+# 2. Extract values
+null_vals_01 <- support(test_00_vs_01)
+obs_stat_01 <- statistic(test_00_vs_01)
+p_val_01 <- pvalue(test_00_vs_01)
+
+# 3. Plot
+ggplot(data.frame(Z = null_vals_01), aes(x = Z)) +
+  geom_histogram(bins = 40, fill = "gray70", color = "white", alpha = 0.8) +
+  geom_vline(xintercept = obs_stat_01, color = "orange", size = 1.2, linetype = "dashed") +
+  labs(
+    title = "Post-hoc Permutation: 0/0 vs 0/1",
+    subtitle = paste("p-value =", format.pval(p_val_01), "| 10,000 Resamples"),
+    x = "Test Statistic (Z)",
+    y = "Frequency"
+  ) +
+  annotate("text", x = obs_stat_01, y = 500, label = paste("Observed Z =", round(obs_stat_01, 2)),
+           color = "orange", color = "white", angle = 90, vjust = -0.5, fontface = "bold")
+```
+
+```{r}
+# 0/1 vs 1/1
+test_01_vs_11 <- oneway_test(mean_PCYT2 ~ rs373468901_GT, 
+                          data = subset(combined_tb, rs373468901_GT %in% c("0/1", "1/1")),
+                          distribution = approximate(nresample = 10000))
+test_01_vs_11
+```
+
+```{r}
+# 2. Extract values
+null_vals_02 <- support(test_01_vs_11)
+obs_stat_02 <- statistic(test_01_vs_11)
+p_val_02 <- pvalue(test_01_vs_11)
+
+# 3. Plot
+ggplot(data.frame(Z = null_vals_02), aes(x = Z)) +
+  geom_histogram(bins = 40, fill = "gray70", color = "white", alpha = 0.8) +
+  geom_vline(xintercept = obs_stat_02, color = "orange", size = 1.2, linetype = "dashed") +
+  labs(
+    title = "Post-hoc Permutation: 0/1 vs 1/1",
+    subtitle = paste("p-value =", format.pval(p_val_02), "| 10,000 Resamples"),
+    x = "Test Statistic (Z)",
+    y = "Frequency"
+  ) +
+  annotate("text", x = obs_stat_02, y = 400, label = paste("Observed Z =", round(obs_stat_02, 2)),
+           color = "orange", color = "white", angle = 90, vjust = -0.5, hjust = 1.5, fontface = "bold")
+```
+
+```{r}
+# 0/0 vs 1/1
+test_00_vs_11 <- oneway_test(mean_PCYT2 ~ rs373468901_GT, 
+                          data = subset(combined_tb, rs373468901_GT %in% c("0/0", "1/1")),
+                          distribution = approximate(nresample = 10000))
+test_00_vs_11
+```
+
+```{r}
+# 2. Extract values
+null_vals_03 <- support(test_00_vs_11)
+obs_stat_03 <- statistic(test_00_vs_11)
+p_val_03 <- pvalue(test_00_vs_11)
+
+# 3. Plot
+ggplot(data.frame(Z = null_vals_03), aes(x = Z)) +
+  geom_histogram(bins = 40, fill = "gray70", color = "white", alpha = 0.8) +
+  geom_vline(xintercept = obs_stat_03, color = "orange", size = 1.2, linetype = "dashed") +
+  labs(
+    title = "Post-hoc Permutation: 0/1 vs 1/1",
+    subtitle = paste("p-value =", format.pval(p_val_03), "| 10,000 Resamples"),
+    x = "Test Statistic (Z)",
+    y = "Frequency"
+  ) +
+  annotate("text", x = obs_stat_03, y = 400, label = paste("Observed Z =", round(obs_stat_03, 2)),
+           color = "orange", color = "white", angle = 90, vjust = -0.5, hjust = 1.5, fontface = "bold")
+```
+
+p-value is less than 0.05 for all comparisons; additive model as previously discussed.
+
+Results agree with Kruskal-Wallis & Wilcox Rank-Sum.
+
+```{r}
+# Permutation test to see if rs377442650 genotype affects mean PCYT2 expression
+rs377442650_permuation_test <- independence_test(mean_PCYT2 ~ rs377442650, 
+                                 data = combined_tb, 
+                                 distribution = approximate(nresample = 10000))
+rs377442650_permuation_test
+```
+
+Significant - p-value \< 0.05. rs377442650 affects genotype.
+
+```{r}
+# Post-hoc permutation tests for rs377442650
+# One-way tests for comparisons between two groups of genotypes to see if both 0/1 and 1/1 genotypes make a difference against wildtype or if it is just 0/1 or 1/1
+
+# 0/0 vs 0/1
+oneway_test(mean_PCYT2 ~ rs377442650_GT, 
+                          data = subset(combined_tb, rs377442650_GT %in% c("0/0", "0/1")),
+                          distribution = approximate(nresample = 10000))
+
+# 0/1 vs 1/1
+oneway_test(mean_PCYT2 ~ rs377442650_GT, 
+                          data = subset(combined_tb, rs377442650_GT %in% c("0/1", "1/1")),
+                          distribution = approximate(nresample = 10000))
+
+# 0/0 vs 1/1
+oneway_test(mean_PCYT2 ~ rs377442650_GT, 
+                          data = subset(combined_tb, rs377442650_GT %in% c("0/0", "1/1")),
+                          distribution = approximate(nresample = 10000))
+```
+
+p-value is less than 0.05 for all comparisons; additive model as previously discussed.
+
+Results agree with Kruskal-Wallis & Wilcox Rank-Sum.
+
+#### 3.2.3.2 Mean SIRT7 expression vs genotype
+
+```{r}
+# Permutation test to see if rs373468901 genotype affects mean SIRT7 expression
+rs373468901_permuation_test_SIRT7 <- independence_test(mean_SIRT7 ~ rs373468901_GT, 
+                                 data = combined_tb, 
+                                 distribution = approximate(nresample = 10000))
+rs373468901_permuation_test_SIRT7
+```
+
+Significant - p-value \< 0.05. rs373468901 affects genotype. This is NOT what Kruskal-Wallis/Wilcox Rank-Sum shows.
+
+```{r}
+# Plotting the observed effect vs the null distribution
+
+obs_stat <- with(combined_tb,
+                 tapply(mean_SIRT7, rs373468901_GT, mean) |>
+                   diff())
+
+perm_stats <- replicate(10000, {
+  perm_gt <- sample(combined_tb$rs373468901_GT)
+  tapply(combined_tb$mean_SIRT7, perm_gt, mean) |>
+    diff()
+})
+
+hist(perm_stats,
+     breaks = 50,
+     col = "grey80",
+     border = "white",
+     main = "Permutation null distribution",
+     xlab = "Difference in mean SIRT7 expression")
+abline(v = obs_stat, col = "red", lwd = 2)
+```
+
+```{r}
+# Post-hoc permutation tests for rs373468901
+# One-way tests for comparisons between two groups of genotypes to see if both 0/1 and 1/1 genotypes make a difference against wildtype or if it is just 0/1 or 1/1
+
+# 0/0 vs 0/1
+oneway_test(mean_SIRT7 ~ rs373468901_GT, 
+                          data = subset(combined_tb, rs373468901_GT %in% c("0/0", "0/1")),
+                          distribution = approximate(nresample = 10000))
+
+# 0/1 vs 1/1
+oneway_test(mean_SIRT7 ~ rs373468901_GT, 
+                          data = subset(combined_tb, rs373468901_GT %in% c("0/1", "1/1")),
+                          distribution = approximate(nresample = 10000))
+
+# 0/0 vs 1/1
+oneway_test(mean_SIRT7 ~ rs373468901_GT, 
+                          data = subset(combined_tb, rs373468901_GT %in% c("0/0", "1/1")),
+                          distribution = approximate(nresample = 10000))
+
+```
+
+Based on this having being heterozygous for rs373468901 is stastically significantly (p-value \< 1e-04) associated with a change in SIRT7 expression.
+
+```{r}
+# Permutation test to see if rs377442650 genotype affects mean SIRT7 expression
+rs377442650_permuation_test_SIRT7 <- independence_test(mean_SIRT7 ~ rs377442650, 
+                                 data = combined_tb, 
+                                 distribution = approximate(nresample = 10000))
+rs377442650_permuation_test_SIRT7
+```
+
+Significant - p-value \< 0.05. rs377442650 affects genotype. This is NOT what Kruskal-Wallis/Wilcox Rank-Sum shows. This is likely because the permutation test has superior statistical power in comparison.
+
+```{r}
+# Post-hoc permutation tests for rs377442650
+# One-way tests for comparisons between two groups of genotypes to see if both 0/1 and 1/1 genotypes make a difference against wildtype or if it is just 0/1 or 1/1
+
+# 0/0 vs 0/1
+oneway_test(mean_SIRT7 ~ rs377442650_GT, 
+                          data = subset(combined_tb, rs377442650_GT %in% c("0/0", "0/1")),
+                          distribution = approximate(nresample = 10000))
+
+# 0/1 vs 1/1
+oneway_test(mean_SIRT7 ~ rs377442650_GT, 
+                          data = subset(combined_tb, rs377442650_GT %in% c("0/1", "1/1")),
+                          distribution = approximate(nresample = 10000))
+
+# 0/0 vs 1/1
+oneway_test(mean_SIRT7 ~ rs377442650_GT, 
+                          data = subset(combined_tb, rs377442650_GT %in% c("0/0", "1/1")),
+                          distribution = approximate(nresample = 10000))
+```
+
+```{r kwBoxplotSIRT7}
+# Boxplot comparing genotype and mean SIRT7 expression
+# This looks ugly in RMarkdown but when exported looks better on the poster
+plt <- ggplot(combined_tb, aes(x = rs377442650_GT, y = mean_SIRT7, fill = rs377442650_GT)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    geom_jitter(width = 0.2, alpha = 0.3) + 
+    labs(x = "rs377442650 genotype",
+         y = "Mean SIRT7 expression") +
+    stat_compare_means(method = "kruskal.test",
+                       label.y = max(combined_tb$mean_SIRT7) * 1.1) + 
+    stat_compare_means(comparisons = list(c("0/0", "0/1"), c("0/1", "1/1"), c("0/0", "1/1")),
+                       method = "wilcox.test", 
+                       label = "p.signif") +
+    theme(
+          legend.position = "bottom",
+          axis.title = element_text(size = 22),   
+          axis.text = element_text(size = 22),                  
+          legend.title = element_text(size = 18),
+          legend.text = element_text(size = 16)
+        ) +
+    labs(
+      fill = "rs377442650 genotype"
+    )
+
+ggsave("results/kwBoxPlotSIRT7.png", plot = plt)
+
+show(plt)
+```
+
+Based on this having being heterozygous for rs377442650 is statistically significantly (p-value \< 1e-04) associated with a change in *SIRT7* expression relative to being wild-type. This looks like it may be due to outliers. There is not a statistically significant change for 0/0 vs 1/1 or 0/1 vs 1/1 comparisons, but this may be due to the small sample sizes.
+
+# 3.2 Testing relationship between *PCYT2* and *SIRT7* gene expression
+
+Non-normally distributed so cannot use Pearson's Correlation
+
+Using Spearmann correlation as non-parametric alternative
+
+```{r}
+cor.test(combined_tb$mean_PCYT2, combined_tb$mean_SIRT7, method = "kendall")
+```
+
+There is no evidence for a correlation between mean *PCYT2* and *SIRT7* gene expression.
+
+```{r}
+combined_tb |>
+  ggscatter(x = "mean_PCYT2", 
+            y = "mean_SIRT7", 
+            add = "reg.line",
+            conf.int = TRUE, 
+            cor.coef = TRUE, 
+            cor.method = "kendall",
+            xlab = "Mean PCYT2 expression",
+            ylab = "Mean SIRT7 expression",
+            title = "Kendall Correlation Plot")
+```
+
+Based on the plot above, it seems like there are some clusters. Perhaps phenotype or variant genotype is the cause. I will run the correlation again after stratifying by phenotype.
+
+```{r}
+combined_tb |>
+  ggscatter(x = "mean_PCYT2", 
+            y = "mean_SIRT7", 
+            add = "reg.line",
+            conf.int = TRUE, 
+            cor.coef = FALSE, 
+            cor.method = "kendall",
+            xlab = "Mean PCYT2 expression",
+            ylab = "Mean SIRT7 expression",
+            title = "Kendall Correlation Plot") +
+  stat_cor(method = "kendall", label.y = 50) + 
+  facet_wrap(~phenotype)
+
+```
+
+```{r}
+combined_tb |>
+  filter(phenotype == 'Epilepsy') |>
+  ggscatter(x = "mean_PCYT2", 
+            y = "mean_SIRT7", 
+            add = "reg.line",
+            conf.int = TRUE, 
+            cor.coef = FALSE, # Set to FALSE here so we can customize with stat_cor
+            xlab = "Mean PCYT2 expression",
+            ylab = "Mean SIRT7 expression",
+            title = "Kendall Correlation Plot For Epilepsy Cohort") +
+  stat_cor(method = "kendall", label.y = 50) + 
+  facet_wrap(~n_variants, ncol = 2) +
+  theme(
+    plot.margin = margin(b = 30, t = 10, l = 10, r = 10)
+  )
+```
+
+```{r}
+# From Gemini
+
+combined_tb |>
+  mutate(either_variant = ifelse(rs373468901_GT != "0/0" | rs377442650_GT != "0/0", 
+                                 "Carrier", "0/0")) |>
+  ggscatter(x = "mean_PCYT2", 
+            y = "mean_SIRT7", 
+            add = "reg.line",
+            conf.int = TRUE, 
+            cor.coef = TRUE, 
+            cor.method = "kendall",
+            color = "either_variant", 
+            xlab = "Mean PCYT2 expression",
+            ylab = "Mean SIRT7 expression",
+            title = "Correlation: 0/0 vs. Carriers of Either Variant") +
+  facet_wrap(~phenotype)
+```
+
+# 4. Power calculations
+
+Power is the probability that the null hypothesis is correctly rejected.
+
+With small sample sizes, the statistical tests used may be underpowered. Here the powers are calculated as well as the necessary sample sizes to achieve a power of 90%.
+
+## 4.1 Testing association between variant frequencies and genotype
+
+Calculating the power for the Fisher's Exact tests for the variant frequencies and genotypes.
+
+### 4.1.1 Power for a given sample size
+
+Using the contingency tables calculated for the tests of association earlier in the analysis.
+
+```{r}
+# Function to calculate the power for a given sample size
+# Takes a contingency table, calculates proportions from it
+# Then calculates the power for the fishers exact test
+# using power.fisher.test instead of power.prop.test since there are small sample sizes/sparse table
+# con: uses simulations so it is a bit slow
+# At sig level p < 0.05
+
+power_for_fishers_sample_size_calculator <- function(var_label,
+                                                     contig_table,
+                                                     comparison_genotype,
+                                                     n1 = 500,
+                                                     n2 = 500) {
+  
+  proportion_table_var <- prop.table(contig_table, margin = 1)
+  
+  # Calc proportion for epilepsy + comparison genotype
+  p1 <- proportion_table_var[1, comparison_genotype] 
+  
+  # Gives the proportion for unaffected + comparison genotype
+  p2 <- proportion_table_var[2, comparison_genotype] 
+  
+  # Run the power test
+  res <- power.fisher.test(p1, p2, n1, n2, alpha = 0.05, nsim = 500, alternative = "two.sided")
+  
+  # Return the results as a tibble
+  tibble(
+    variant_label = var_label,
+    comparison_GT = comparison_genotype,
+    wt_proportion = p1,
+    comparison_proportion = p2,
+    power = as.numeric(res) 
+  )
+}
+
+```
+
+```{r}
+# Creating the results tibbles for each of the Fishers Tests
+
+var1_het <- power_for_fishers_sample_size_calculator(
+  var_label = "chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A",
+                                         contig_table = contingency_table_var1,
+                                         comparison_genotype = "0/1")
+
+var2_het <- power_for_fishers_sample_size_calculator(var_label = "chr17:81912397:G>A",
+                                         contig_table = contingency_table_var2,
+                                         comparison_genotype = "0/1")
+
+var3_het <- power_for_fishers_sample_size_calculator(var_label = "rs373468901",
+                                         contig_table = wt_and_heterzygous_var3_contingency_table,
+                                         comparison_genotype = "0/1")
+
+var3_homo <- power_for_fishers_sample_size_calculator(var_label = "rs373468901",
+                                         contig_table = wt_and_homozygous_var3_contingency_table,
+                                         comparison_genotype = "1/1")
+
+var4_het <- power_for_fishers_sample_size_calculator(var_label = "rs377442650",
+                                         contig_table = wt_and_heterzygous_var4_contingency_table,
+                                         comparison_genotype = "0/1")
+
+var4_homo <- power_for_fishers_sample_size_calculator(var_label = "rs377442650",
+                                         contig_table = wt_and_homozygous_var4_contingency_table,
+                                         comparison_genotype = "1/1")
+```
+
+```{r}
+# Looking at the final tibble
+all_power_results <- bind_rows(
+  var1_het,
+  var2_het,
+  var3_het,
+  var3_homo,
+  var4_het,
+  var4_homo
+)
+
+all_power_results
+```
+
+### 4.1.2 Sample size for a given power
+
+```{r}
+# Function to calculate the sample size in each group necessary for 90% power
+# Uses power.prop.test since the power.fisher.test does not enable to calculate sample size for a given power
+# At sig level p < 0.05
+
+sample_size_for_ninety_power_calculator <- function(var_label,
+                                                     contig_table,
+                                                     comparison_genotype) {
+  
+  proportion_table_var <- prop.table(contig_table, margin = 1)
+  
+  # Calc proportion for epilepsy + comparison genotype
+  p1 <- proportion_table_var[1, comparison_genotype] 
+  
+  # Calc proportion for unaffected + comparison genotype
+  p2 <- proportion_table_var[2, comparison_genotype] 
+  
+  res <- power.prop.test(power = 0.9,p1 = p1, p2 = p2)
+  
+  # return results as a tibble
+  tibble(
+    variant_label = var_label,
+    comparison_GT = comparison_genotype,
+    sample_size_per_group_for_ninety_pwr = ceiling(res$n)
+  )
+}
+
+
+```
+
+```{r}
+# Running the sample size calculator on all the relevant contingency tables
+
+var1_het <- sample_size_for_ninety_power_calculator(
+  var_label = "chr17:81911677:ACCCACACCTGGCCTCTCCGCACCG>A",
+                                         contig_table = contingency_table_var1,
+                                         comparison_genotype = "0/1")
+
+var2_het <- sample_size_for_ninety_power_calculator(var_label = "chr17:81912397:G>A",
+                                         contig_table = contingency_table_var2,
+                                         comparison_genotype = "0/1")
+
+var3_het <- sample_size_for_ninety_power_calculator(var_label = "rs373468901",
+                                         contig_table = wt_and_heterzygous_var3_contingency_table,
+                                         comparison_genotype = "0/1")
+
+var3_homo <- sample_size_for_ninety_power_calculator(var_label = "rs373468901",
+                                         contig_table = wt_and_homozygous_var3_contingency_table,
+                                         comparison_genotype = "1/1")
+
+var4_het <- sample_size_for_ninety_power_calculator(var_label = "rs377442650",
+                                         contig_table = wt_and_heterzygous_var4_contingency_table,
+                                         comparison_genotype = "0/1")
+
+var4_homo <- sample_size_for_ninety_power_calculator(var_label = "rs377442650",
+                                         contig_table = wt_and_homozygous_var4_contingency_table,
+                                         comparison_genotype = "1/1")
+```
+
+```{r}
+# Looking at the final tibble
+all_sample_size_results <- bind_rows(
+  var1_het,
+  var2_het,
+  var3_het,
+  var3_homo,
+  var4_het,
+  var4_homo
+)
+
+all_sample_size_results
+```
+
+```{r}
+# Combining with the power calc table
+final_power_and_n_table <- full_join(all_power_results, all_sample_size_results,
+                                     by = join_by(variant_label, comparison_GT))
+final_power_and_n_table
+```
+
+Interpretation of the table above:
+
+1.  The Fisher's Exact tests were underpowered, except for:
+    1.  rs373468901 0/1 vs 0/0
+    2.  rs377442650 0/1 vs 0/0
+    3.  Comparison with the homozygotes for the same variants were not well-powered, likely because of the rarity thereof
+2.  To get 90% power, \> 15 000 patients are required for chr17:81912397:G\>A variant
+
+# 5. PCA
+
+To assess what could explain the variation between samples.
+
+```{r}
+# Prepare the data for PCA
+# Exclude derived columns (mean, sd, cv) to avoid "double counting" variables
+pca_data <- combined_tb |>
+  mutate(n_affected_alleles = as.numeric(n_affected_alleles)) |>
+  dplyr::select(mean_PCYT2,
+                mean_SIRT7,
+                n_affected_alleles) |> # There may be a collinearity problem with including the gene expression and n_affected_alleles
+  scale() # scaling so variables with higher values don't dominate
+
+# Run PCA
+pca_res <- prcomp(pca_data)
+
+# table for plotting that includes metadata
+# 'either_variant' label for coloring
+plot_data <- combined_tb |>
+  mutate(either_variant = ifelse(rs373468901_GT != "0/0" | rs377442650_GT != "0/0", 
+                                 "Carrier", "0/0")) |>
+  bind_cols(as.data.frame(pca_res$x)) # Add PC1, PC2, etc.
+
+# PCA: Colored by Phenotype
+p1 <- ggplot(plot_data, aes(x = PC1, y = PC2, color = phenotype)) +
+  geom_point(alpha = 0.6) +
+  labs(title = "PCA: Colored by Phenotype",
+       subtitle = paste0("PC1 (", round(100*summary(pca_res)$importance[2,1], 1), "%) vs ",
+                         "PC2 (", round(100*summary(pca_res)$importance[2,2], 1), "%)"))
+
+# PCA: Colored by Genotype (Either Variant)
+p2 <- ggplot(plot_data, aes(x = PC1, y = PC2, color = either_variant)) +
+  geom_point(alpha = 0.6) +
+  labs(title = "PCA: Colored by Genotype",
+       subtitle = "Checking if genetic variants drive the primary variability")
+
+# PCA: Coloured by mean PCYT2
+p4 <- ggplot(plot_data, aes(x = PC1, y = PC2, color = mean_PCYT2)) +
+  geom_point(alpha = 0.6) +
+  labs(title = "PCA: Colored by mean PCYT2 expression",
+       subtitle = "Checking if mean PCYT2 expression drives the primary variability")
+
+# PCA: Coloured by mean SIRT7
+p5 <- ggplot(plot_data, aes(x = PC1, y = PC2, color = mean_SIRT7)) +
+  geom_point(alpha = 0.6) +
+  labs(title = "PCA: Colored by mean SIRT7 expression",
+       subtitle = "Checking if mean SIRT7 expression drives the primary variability")
+
+# Show plots
+print(p1)
+print(p2)
+print(p4)
+print(p5)
+```
+
+```{r pcaNalleles}
+# PCA: Coloured by n_affected_alleles
+p3 <- ggplot(plot_data, aes(x = PC1, y = PC2, color = factor(n_affected_alleles))) +
+  geom_point(alpha = 0.6) +
+  labs(x = "PC1 (73.5%)",
+       y = "PC2 (24.6%)",
+       color = "Number of variant alleles") +
+  theme(
+          legend.position = "bottom",
+          axis.title = element_text(size = 22),   
+          axis.text = element_text(size = 22),                  
+          legend.title = element_text(size = 18),
+          legend.text = element_text(size = 16)
+        )
+show(p3)
+
+ggsave(plot = p3, "results/pcaNalleles.png")
+```
+
+```{r}
+# Proportion of variance explained
+summary(pca_res)
+```
+
+```{r}
+# PCA: Coloured by n_affected_alleles
+p3 <- ggplot(plot_data, aes(x = PC1, y = PC2, color = factor(n_affected_alleles))) +
+  geom_point(alpha = 0.6) +
+  labs(x = "PC1 (73.5%)",
+       y = "PC2 (24.6%)",
+       color = "Number of variant alleles") +
+  theme(
+          legend.position = "bottom",
+          axis.title = element_text(size = 22),   
+          axis.text = element_text(size = 22),                  
+          legend.title = element_text(size = 18),
+          legend.text = element_text(size = 16)
+        )
+show(p3)
+
+ggsave(plot = p3, "results/pcaNalleles.png")
+```
+
+```{r biplotPCA}
+
+biplt <- fviz_pca_biplot(pca_res, 
+                label = "var",              
+                repel = TRUE,               
+                habillage = combined_tb$phenotype, 
+                col.var = "steelblue",
+                title = NULL) +
+  # Manually expand the plot space to fit the text labels
+  scale_x_continuous(expand = expansion(mult = c(0.2, 0.2))) + 
+  scale_y_continuous(expand = expansion(mult = c(0.2, 0.2))) +
+  theme(
+          legend.position = "bottom",
+          axis.title = element_text(size = 22),   
+          axis.text = element_text(size = 22),                  
+          legend.title = element_text(size = 18),
+          legend.text = element_text(size = 16)
+        )
+
+show(biplt)
+
+ggsave("results/biplotPCA.png", plot = biplt)
+```
+
+```{r}
+# Extract the loadings
+loadings <- as.data.frame(pca_res$rotation)
+
+# Print the loadings for the first two components
+print(loadings[, 1:2])
+```
+
+PC1 (the x-axis) represents the **genetic impact**, showing that higher allele counts correlate with lower *PCYT2* expression. PC2 (the y-axis) represents **residual SIRT7 variance**, capturing changes in SIRT7 expression that aren't tied to the genetic variants.
+
+The *PCYT2* expression and number of affected alleles show a high degree of co-linearity. The magnitude of their effects are almost exactly the same, albeit in opposite directions.
+
+This suggests that the variant genotypes are predictive of *PCYT2* expression.
+
+# 6. On multiple correction
+
+When performing multiple tests, the risk of Type I error increases. Given that there are only four variants, multiple testing correction e.g. Bonferroni was *not* applied.
+
+# 7. Packages and references
+
+I acknowledge the use of Gemini 3 for assistance drafting code.
+
+```{r}
+sessionInfo()
+```
